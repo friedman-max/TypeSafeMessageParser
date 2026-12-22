@@ -55,6 +55,21 @@ Running Tests
    # Run with verbose output
    ctest --preset test-unixlike-clang-20-debug --output-on-failure
 
+Clang-Tidy
+----------
+
+The clang-tidy configuration enables the ``modernize-*`` checks (except the
+project's trailing-return-type style) and reports diagnostics in first-party
+headers. To focus on modernization findings without a compilation database:
+
+.. code-block:: bash
+
+   clang-tidy src/main.cpp --checks='-*,modernize-*,-modernize-use-trailing-return-type' \
+     -- -std=c++23 -Isrc/include
+
+For the Catch2 tests and benchmarks, also pass the Catch2 include directory as
+an ``-isystem`` compiler argument.
+
 Running Benchmarks
 ------------------
 
@@ -81,6 +96,28 @@ Benchmark categories:
 - Frame parsing (with and without CRC)
 - ``std::span`` vs ``std::array`` performance comparison
 - Bit-field and float parsing
+
+Fuzzing and Sanitizers
+----------------------
+
+The libFuzzer targets exercise ``parseFrame`` and ``convertAll`` with arbitrary
+input. Configure them with Clang and run a bounded smoke test:
+
+.. code-block:: bash
+
+   cmake -S . -B build-fuzz -G Ninja -DCMAKE_CXX_COMPILER=clang++ \
+     -DENABLE_TESTING=OFF -DENABLE_FUZZING=ON -DBUILD_EXAMPLE=OFF \
+     -DENABLE_CONAN_PROVIDER=OFF
+   cmake --build build-fuzz
+   ./build-fuzz/test/fuzz/fuzz_parse_frame -max_total_time=10
+   ./build-fuzz/test/fuzz/fuzz_convert_all -max_total_time=10
+
+Both fuzzers build with AddressSanitizer and UndefinedBehaviorSanitizer. The
+regular test suite can also be built with ``-DENABLE_SANITIZER_ADDRESS=ON`` and
+``-DENABLE_SANITIZER_UNDEFINED_BEHAVIOR=ON``.
+
+The CI matrix covers GCC 14/15, Clang 18/19, and MSVC 2022. A 32-bit GCC compile
+also checks that the public header works with exceptions and RTTI disabled.
 
 Test Design Principles
 ----------------------

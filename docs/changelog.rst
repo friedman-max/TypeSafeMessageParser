@@ -1,14 +1,44 @@
 Changelog
 =========
 
+Versioning and API stability
+----------------------------
+
+The project follows Semantic Versioning. While the major version is zero,
+minor releases may make breaking changes; patch releases are for compatible
+fixes. From 1.0 onward, incompatible public API changes require a major
+release, backward-compatible additions a minor release, and compatible fixes
+a patch release. Public headers and documented APIs are covered by this policy;
+``detail`` namespaces are not.
+
+When practical, APIs are deprecated with a documented replacement and a
+compiler deprecation warning before removal. Deprecations and removals are
+recorded here under the relevant release, together with migration guidance.
+Release maintainers update this changelog for every release.
+
 v0.2.0 (Unreleased)
 --------------------
 
 Added
 ^^^^^
 
+**Core API and diagnostics:**
+
+- Use constexpr endian/bit-cast conversions, C++23 expected operations, and table-driven runtime CRCs.
+- Constrain field APIs and custom validators with named concepts; support static call operators.
+- Use ``std::println`` in examples when available and document the coroutine streaming decision.
+- Split the public implementation into focused headers while retaining ``MessageParser.h`` as the umbrella include.
+- Added install/export support for ``TypeSafeMessageParser::TypeSafeMessageParser``, plus Conan and vcpkg overlay-port packaging.
+- Added ``ParseFailure`` and detailed field/frame parsing APIs without changing existing result types.
+- Added ``[[nodiscard]]`` annotations, field/frame bounds checks, and clearer compile-time diagnostics.
+- Added libFuzzer targets and CI coverage for ASan/UBSan, GCC 15, MSVC 2022, and a 32-bit no-exceptions/no-RTTI build.
+
 **Parsing & Encoding:**
 
+- Added checked whole-message encoding, ``makeMessage()``, round-trip checks, and bit-level overlap/coverage diagnostics.
+- Added signed and unsigned bit fields up to 64 bits, DBC Intel/Motorola numbering, and checked bit-field encoding.
+- Added physical-value scaling with exact-representability checks on encoding.
+- Added bounds-checked, allocation-free one-byte length-prefixed and TLV views.
 - **Message serialization** — ``encodeField()``, ``encodeFieldChecked()``, ``encodeFloatField()``, ``encodeDoubleField()`` write typed values back into byte arrays
 - **Bit-field support** — ``BitFieldConfiguration`` and ``convertBitField()`` for sub-byte field access
 - **Signed integer support** — ``int8_t``, ``int16_t``, ``int32_t`` fields with two's complement parsing
@@ -22,6 +52,8 @@ Added
 
 **Protocol Features:**
 
+- Added parameterized CRCs, CCITT/Modbus/X25/CRC-32C presets, Fletcher-16, and XOR checksums.
+- Added fixed-capacity runtime frame building and incremental callback-based framing.
 - **CRC/checksum verification** — ``computeCrc8()``, ``computeCrc16()``, ``computeCrc32()``, ``computeChecksum8()``, ``verifyCrc8()``, ``verifyCrc16()``
 - **Message framing** — ``FrameDefinition``, ``buildFrame()``, ``parseFrame()`` for header/length/payload/CRC/trailer protocols
 - **Message ID dispatch** — ``MessageEntry``, ``MessageRegistry``, ``makeRegistry()`` for compile-time message routing

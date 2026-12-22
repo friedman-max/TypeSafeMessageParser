@@ -3,6 +3,7 @@
 #include <concepts>
 #include <format>
 #include <functional>
+#include <numbers>
 #include <span>
 #include <sstream>
 #include <vector>
@@ -142,7 +143,7 @@ TEST_CASE("Check MinMaxRange with above upper range data")
 TEST_CASE("Check MinMaxRange complete range")
 {
     using Type = uint8_t;
-    constexpr FieldRanges::MinMaxRange range{ .min = 20, .max = 240 };
+    constexpr FieldRanges::MinMaxRange range{ .min = Type{ 20 }, .max = Type{ 240 } };
     static constexpr auto val = FieldConfiguration<0, Type, range>{};
     struct Message
     {
@@ -579,6 +580,20 @@ TEST_CASE("makeField creates field configuration equivalent to manual declaratio
     STATIC_REQUIRE(*parsed == uint16_t{ 0x1234 });
 }
 
+TEST_CASE("makeField and makeBitField defaults respect signed field ranges")
+{
+    static constexpr auto signedField = MessageParser::makeField<0, std::int8_t>();
+    constexpr std::array<std::uint8_t, 1> signedData = { 0xFF };
+    constexpr auto signedResult = MessageParser::convertByteType(signedData, signedField);
+    STATIC_REQUIRE(signedResult.has_value());
+    STATIC_REQUIRE(*signedResult == -1);
+
+    static constexpr auto signedBits = MessageParser::makeBitField<0, 0, 8, std::int8_t>();
+    constexpr auto bitResult = MessageParser::convertBitField(signedData, signedBits);
+    STATIC_REQUIRE(bitResult.has_value());
+    STATIC_REQUIRE(*bitResult == -1);
+}
+
 TEST_CASE("makeBitField creates bit-field configuration")
 {
     static constexpr auto field = MessageParser::makeBitField<0, 4, 4, uint8_t>();
@@ -641,6 +656,93 @@ TEST_CASE("MessageSchema parse forwards to parseMessage")
 
     // This should compile and execute without assertion, mirroring parseMessage behavior.
     schema.parse(msg);
+}
+
+TEST_CASE("Declarative messages encode and parse checked field tuples")
+{
+    static constexpr auto big = NamedFieldConfiguration<0, std::uint16_t>{ .name = "big" };
+    static constexpr auto little = NamedFieldConfiguration<3, std::uint16_t,
+      FieldRanges::MinMaxRange{ .min = std::uint16_t{ 10 }, .max = std::uint16_t{ 1000 } }, ByteOrder::LittleEndian>{ .name = "little" };
+    constexpr auto message = MessageParser::makeMessage(big, little);
+    constexpr decltype(message)::Values values{ std::uint16_t{ 0x1234 }, std::uint16_t{ 500 } };
+    constexpr auto encoded = message.encode(values);
+    STATIC_REQUIRE(decltype(message)::sizeBytes() == 5);
+    STATIC_REQUIRE(encoded.has_value());
+    STATIC_REQUIRE(*encoded == std::array<std::uint8_t, 5>{ 0x12, 0x34, 0, 0xF4, 0x01 });
+    STATIC_REQUIRE(message.roundTrips(values));
+    STATIC_REQUIRE(message.validate(*encoded));
+    STATIC_REQUIRE(std::get<1>(*message.parse(*encoded)) == 500);
+
+    constexpr auto invalid = message.encode(decltype(message)::Values{ std::uint16_t{ 0 }, std::uint16_t{ 9 } });
+    STATIC_REQUIRE_FALSE(invalid.has_value());
+    STATIC_REQUIRE(invalid.error().code == FieldRanges::ParseError::BelowRange);
+    STATIC_REQUIRE(invalid.error().fieldIndex == 1);
+    STATIC_REQUIRE(invalid.error().fieldName == "little");
+    STATIC_REQUIRE_FALSE(message.roundTrips(decltype(message)::Values{ std::uint16_t{ 0 }, std::uint16_t{ 9 } }));
+
+    constexpr std::array<std::uint8_t, 4> shortBytes{};
+    const auto parsed = message.parse(std::span<const std::uint8_t>{ shortBytes });
+    REQUIRE_FALSE(parsed.has_value());
+    REQUIRE(parsed.error().code == FieldRanges::ParseError::InvalidSize);
+    REQUIRE(parsed.error().fieldIndex == 1);
+}
+
+TEST_CASE("DBC bit fields encode and decode Intel and Motorola numbering")
+{
+    constexpr auto intel = DbcBitFieldConfiguration<4, 12, std::uint16_t, DbcBitOrder::Intel>{};
+    constexpr auto motorola = DbcBitFieldConfiguration<3, 12, std::uint16_t, DbcBitOrder::Motorola>{};
+    constexpr auto intelMessage = MessageParser::makeMessage(intel);
+    constexpr auto motorolaMessage = MessageParser::makeMessage(motorola);
+    constexpr auto intelBytes = intelMessage.encode({ std::uint16_t{ 0xABC } });
+    constexpr auto motorolaBytes = motorolaMessage.encode({ std::uint16_t{ 0xABC } });
+    STATIC_REQUIRE(intelBytes.has_value());
+    STATIC_REQUIRE(*intelBytes == std::array<std::uint8_t, 2>{ 0xC0, 0xAB });
+    STATIC_REQUIRE(*motorolaBytes == std::array<std::uint8_t, 2>{ 0x0A, 0xBC });
+    STATIC_REQUIRE(intelMessage.roundTrips({ std::uint16_t{ 0xABC } }));
+    STATIC_REQUIRE(motorolaMessage.roundTrips({ std::uint16_t{ 0xABC } }));
+    STATIC_REQUIRE(intelMessage.encode({ std::uint16_t{ 0x1000 } }).error().code == FieldRanges::ParseError::AboveRange);
+    const std::array<std::uint8_t, 1> shortBytes{};
+    REQUIRE(MessageParser::convertBitField(std::span<const std::uint8_t>{ shortBytes }, intel).error() == FieldRanges::ParseError::InvalidSize);
+}
+
+TEST_CASE("Bit fields support 64 bits across nine bytes and signed values")
+{
+    constexpr auto wide = BitFieldConfiguration<0, 4, 64, std::uint64_t>{};
+    constexpr auto message = MessageParser::makeMessage(wide);
+    constexpr auto encoded = message.encode({ 0xFEDCBA9876543210ULL });
+    STATIC_REQUIRE(encoded.has_value());
+    STATIC_REQUIRE(*encoded == std::array<std::uint8_t, 9>{ 0x0F, 0xED, 0xCB, 0xA9, 0x87, 0x65, 0x43, 0x21, 0x00 });
+    STATIC_REQUIRE(message.roundTrips({ 0xFEDCBA9876543210ULL }));
+
+    constexpr auto signedField = DbcBitFieldConfiguration<3, 12, std::int16_t, DbcBitOrder::Motorola>{};
+    constexpr auto signedMessage = MessageParser::makeMessage(signedField);
+    STATIC_REQUIRE(signedMessage.roundTrips({ std::int16_t{ -11 } }));
+    STATIC_REQUIRE(signedMessage.encode({ std::int16_t{ -2049 } }).error().code == FieldRanges::ParseError::BelowRange);
+    STATIC_REQUIRE(signedMessage.encode({ std::int16_t{ 2048 } }).error().code == FieldRanges::ParseError::AboveRange);
+
+    std::array<std::uint8_t, 2> bytes{ 0xF0, 0x00 };
+    REQUIRE(MessageParser::encodeBitFieldChecked(bytes, signedField, std::int16_t{ -11 }).has_value());
+    REQUIRE(bytes[0] == 0xFF);
+    REQUIRE(*MessageParser::convertBitField(bytes, signedField) == -11);
+}
+
+TEST_CASE("Layout reports gaps and bit-precise overlaps")
+{
+    using High = BitFieldConfiguration<0, 0, 4, std::uint8_t>;
+    using Low = DbcBitFieldConfiguration<0, 4, std::uint8_t, DbcBitOrder::Intel>;
+    using Overlap = DbcBitFieldConfiguration<2, 4, std::uint8_t, DbcBitOrder::Intel>;
+    using Later = FieldConfiguration<2, std::uint8_t>;
+    constexpr auto layout = MessageParser::inspectLayout<High, Low, Later>();
+    STATIC_REQUIRE_FALSE(layout.hasOverlap());
+    STATIC_REQUIRE(layout.coveredBits == 16);
+    STATIC_REQUIRE(layout.gapBits == 8);
+    constexpr auto overlap = MessageParser::inspectLayout<High, Low, Overlap>();
+    STATIC_REQUIRE(overlap.hasOverlap());
+    STATIC_REQUIRE(overlap.firstOverlap == 0);
+    STATIC_REQUIRE(overlap.secondOverlap == 2);
+    constexpr auto message = MessageParser::makeMessage(High{}, Low{});
+    STATIC_REQUIRE(message.roundTrips({ std::uint8_t{ 0xA }, std::uint8_t{ 0xB } }));
+    STATIC_REQUIRE(*message.encode({ std::uint8_t{ 0xA }, std::uint8_t{ 0xB } }) == std::array<std::uint8_t, 1>{ 0xAB });
 }
 
 // ===========================================================================
@@ -779,6 +881,30 @@ TEST_CASE("Signed int16_t field big-endian")
     STATIC_REQUIRE(*result == int16_t{ -2 });
 }
 
+TEST_CASE("Signed and floating-point values round-trip in both byte orders at compile time")
+{
+    constexpr auto check = [] {
+        std::array<std::uint8_t, 16> data{};
+        constexpr auto signedBe = FieldConfiguration<0, std::int32_t>{};
+        constexpr auto signedLe = FieldConfiguration<4, std::int32_t, FieldRanges::MinMaxRange{ .min = INT32_MIN, .max = INT32_MAX }, ByteOrder::LittleEndian>{};
+        MessageParser::encodeField(data, signedBe, std::int32_t{ -2 });
+        MessageParser::encodeField(data, signedLe, std::int32_t{ -2 });
+        MessageParser::encodeDoubleField<8, ByteOrder::LittleEndian>(data, 1.5);
+        return data[0] == 0xFF && data[3] == 0xFE && data[4] == 0xFE && data[7] == 0xFF && *MessageParser::convertByteType(data, signedBe) == -2
+               && *MessageParser::convertByteType(std::span<const std::uint8_t>{ data }, signedLe) == -2 && MessageParser::getDoubleField<8, ByteOrder::LittleEndian>(data) == 1.5;
+    };
+    STATIC_REQUIRE(check());
+    REQUIRE(check());
+}
+
+TEST_CASE("Multi-byte decoding preserves non-byte array element behavior")
+{
+    constexpr std::array<std::uint16_t, 2> data{ 0, 0x100 };
+    constexpr auto result = MessageParser::convertByteType(data, FieldConfiguration<0, std::uint16_t>{});
+    STATIC_REQUIRE(result.has_value());
+    STATIC_REQUIRE(*result == 0x100);
+}
+
 TEST_CASE("Signed int16_t field little-endian")
 {
     static constexpr auto val = FieldConfiguration<0, int16_t, FieldRanges::MinMaxRange{ .min = int16_t{ -32768 }, .max = int16_t{ 32767 } }, ByteOrder::LittleEndian>{};
@@ -808,6 +934,16 @@ TEST_CASE("Signed int8_t range validation works")
 // ===========================================================================
 // Floating-point field support tests
 // ===========================================================================
+
+TEST_CASE("Parsing accepts dynamically sized message containers")
+{
+    const std::vector<std::uint8_t> msg{ 0x3F, 0xF0, 0, 0, 0, 0, 0, 0 };
+    REQUIRE(MessageParser::getField<FieldConfiguration<0, std::uint8_t>>(msg) == 0x3F);
+    REQUIRE(*MessageParser::convertByteType(msg, FieldConfiguration<0, std::uint16_t>{}) == 0x3FF0);
+    REQUIRE(*MessageParser::convertBitField(msg, BitFieldConfiguration<0, 0, 4, std::uint8_t>{}) == 3);
+    REQUIRE(MessageParser::getFloatField<0>(msg) == 1.875f);
+    REQUIRE(MessageParser::getDoubleField<0>(msg) == 1.0);
+}
 
 TEST_CASE("Float field big-endian parse")
 {
@@ -894,6 +1030,29 @@ TEST_CASE("BitField with range validation")
 // ===========================================================================
 // Custom validator predicate tests
 // ===========================================================================
+
+#if defined(__cpp_static_call_operator) && __cpp_static_call_operator >= 202207L
+struct EvenStaticPredicate
+{
+    static constexpr bool operator()(std::uint8_t value)
+    {
+        return value % 2 == 0;
+    }
+};
+
+TEST_CASE("CustomRange accepts static call operators")
+{
+    static_assert(FieldRanges::Validator<EvenStaticPredicate, std::uint8_t>);
+    static_assert(!FieldRanges::Validator<int, std::uint8_t>);
+    static_assert(MessageParser::FieldConfig<FieldConfiguration<0, std::uint8_t>>);
+    static_assert(!MessageParser::FieldConfig<int>);
+    static constexpr auto field = FieldConfiguration<0, std::uint8_t, FieldRanges::CustomRange<std::uint8_t, EvenStaticPredicate>{ {} }>{};
+    constexpr std::array<std::uint8_t, 1> valid{ 4 };
+    constexpr std::array<std::uint8_t, 1> invalid{ 3 };
+    STATIC_REQUIRE(MessageParser::convertByteType(valid, field).has_value());
+    STATIC_REQUIRE(MessageParser::convertByteType(invalid, field).error() == FieldRanges::ParseError::CustomValidationFailed);
+}
+#endif
 
 TEST_CASE("CustomRange with predicate accepting even numbers")
 {
@@ -1096,17 +1255,17 @@ TEST_CASE("Encode float big-endian")
 TEST_CASE("Encode float little-endian")
 {
     std::array<uint8_t, 4> msg{};
-    MessageParser::encodeFloatField<0, ByteOrder::LittleEndian>(msg, 2.718f);
+    MessageParser::encodeFloatField<0, ByteOrder::LittleEndian>(msg, std::numbers::e_v<float>);
     auto decoded = MessageParser::getFloatField<0, ByteOrder::LittleEndian>(msg);
-    REQUIRE(decoded == Catch::Approx(2.718f).epsilon(0.001f));
+    REQUIRE(decoded == Catch::Approx(std::numbers::e_v<float>).epsilon(0.001f));
 }
 
 TEST_CASE("Encode double big-endian")
 {
     std::array<uint8_t, 8> msg{};
-    MessageParser::encodeDoubleField<0, ByteOrder::BigEndian>(msg, 3.14159265);
+    MessageParser::encodeDoubleField<0, ByteOrder::BigEndian>(msg, std::numbers::pi);
     auto decoded = MessageParser::getDoubleField<0, ByteOrder::BigEndian>(msg);
-    REQUIRE(decoded == Catch::Approx(3.14159265).epsilon(0.0000001));
+    REQUIRE(decoded == Catch::Approx(std::numbers::pi).epsilon(0.0000001));
 }
 
 TEST_CASE("Roundtrip encode-decode uint16_t preserves value")
@@ -1122,6 +1281,38 @@ TEST_CASE("Roundtrip encode-decode uint16_t preserves value")
 // ===========================================================================
 // CRC / Checksum tests
 // ===========================================================================
+
+TEST_CASE("CRC constexpr and runtime paths agree for all byte values")
+{
+    static constexpr auto data = [] {
+        std::array<std::uint8_t, 256> bytes{};
+        for (std::size_t i = 0; i < bytes.size(); ++i)
+            bytes[i] = static_cast<std::uint8_t>(i);
+        return bytes;
+    }();
+    static constexpr std::array<std::size_t, 6> lengths{ 0, 1, 7, 32, 128, 256 };
+    static constexpr auto expected = [] {
+        std::array<std::array<std::uint32_t, 3>, lengths.size()> values{};
+        for (std::size_t i = 0; i < lengths.size(); ++i)
+        {
+            const auto payload = std::span<const std::uint8_t>{ data }.first(lengths[i]);
+            values[i] = { MessageParser::computeCrc8(payload), MessageParser::computeCrc16(payload), MessageParser::computeCrc32(payload) };
+        }
+        return values;
+    }();
+    for (std::size_t i = 0; i < lengths.size(); ++i)
+    {
+        const auto payload = std::span<const std::uint8_t>{ data }.first(lengths[i]);
+        REQUIRE(MessageParser::computeCrc8(payload) == expected[i][0]);
+        REQUIRE(MessageParser::computeCrc16(payload) == expected[i][1]);
+        REQUIRE(MessageParser::computeCrc32(payload) == expected[i][2]);
+    }
+
+    constexpr std::array<std::uint8_t, 9> check{ '1', '2', '3', '4', '5', '6', '7', '8', '9' };
+    STATIC_REQUIRE(MessageParser::computeCrc8(check) == 0xF4);
+    STATIC_REQUIRE(MessageParser::computeCrc16(check) == 0x29B1);
+    STATIC_REQUIRE(MessageParser::computeCrc32(check) == 0xCBF43926);
+}
 
 TEST_CASE("CRC-8 computation")
 {
@@ -1177,6 +1368,19 @@ TEST_CASE("verifyCrc8 fails for incorrect CRC")
     auto result = MessageParser::verifyCrc8<0, 3, 3>(msg);
     REQUIRE_FALSE(result.has_value());
     REQUIRE(result.error() == FieldRanges::ParseError::ChecksumMismatch);
+}
+
+TEST_CASE("Parameterized CRC presets match published check vectors")
+{
+    constexpr std::array<std::uint8_t, 9> data{ '1', '2', '3', '4', '5', '6', '7', '8', '9' };
+    STATIC_REQUIRE(MessageParser::computeCrc<MessageParser::Crc16Ccitt>(data) == 0x29B1);
+    STATIC_REQUIRE(MessageParser::computeCrc<MessageParser::Crc16Modbus>(data) == 0x4B37);
+    STATIC_REQUIRE(MessageParser::computeCrc<MessageParser::Crc16X25>(data) == 0x906E);
+    STATIC_REQUIRE(MessageParser::computeCrc<MessageParser::Crc32C>(data) == 0xE3069283);
+    STATIC_REQUIRE(MessageParser::computeFletcher16(data) == 0x1EDE);
+    STATIC_REQUIRE(MessageParser::computeXorChecksum(data) == 0x31);
+    const std::span<const std::uint8_t> runtime{ data };
+    REQUIRE(MessageParser::computeCrc<MessageParser::Crc16Modbus>(runtime) == 0x4B37);
 }
 
 // ===========================================================================
@@ -1236,6 +1440,112 @@ TEST_CASE("Parse frame fails with insufficient size")
     auto result = MessageParser::parseFrame<Frame>(std::span<const uint8_t>(data));
     REQUIRE_FALSE(result.has_value());
     REQUIRE(result.error() == FieldRanges::ParseError::InvalidSize);
+}
+
+TEST_CASE("Runtime frame builder and fixed-capacity storage check bounds")
+{
+    using Frame = MessageParser::FrameDefinition<0xAA, 0x55, 3, true>;
+    constexpr std::array<std::uint8_t, 3> payload{ 1, 2, 3 };
+    constexpr auto built = MessageParser::buildFrame<Frame>(std::span<const std::uint8_t>{ payload });
+    STATIC_REQUIRE(built.has_value());
+    STATIC_REQUIRE(built->size() == Frame::maxFrameSize);
+    STATIC_REQUIRE(MessageParser::parseFrame<Frame>(built->span())->size() == 3);
+    constexpr std::array<std::uint8_t, 4> oversized{};
+    STATIC_REQUIRE(MessageParser::buildFrame<Frame>(std::span<const std::uint8_t>{ oversized }).error() == FieldRanges::ParseError::InvalidSize);
+
+    MessageParser::StaticVector<int, 1> values;
+    REQUIRE(values.push_back(4).has_value());
+    REQUIRE(values.push_back(5).error() == FieldRanges::ParseError::InvalidSize);
+    REQUIRE(values.span()[0] == 4);
+    REQUIRE(values.resize(0).has_value());
+    REQUIRE(values.resize(1).has_value());
+    REQUIRE(values.span()[0] == 0);
+    REQUIRE(values.resize(2).error() == FieldRanges::ParseError::InvalidSize);
+}
+
+TEST_CASE("Streaming frames handle chunks, errors, resynchronization and reset")
+{
+    using Frame = MessageParser::FrameDefinition<0xAA, 0x55, 3, true>;
+    constexpr auto first = MessageParser::buildFrame<Frame>(std::array<std::uint8_t, 2>{ 1, 2 });
+    constexpr auto second = MessageParser::buildFrame<Frame>(std::array<std::uint8_t, 1>{ 3 });
+    MessageParser::FrameStreamParser<Frame> parser;
+    std::vector<std::vector<std::uint8_t>> received;
+    auto callback = [&received](std::span<const std::uint8_t> payload) { received.emplace_back(payload.begin(), payload.end()); };
+
+    constexpr std::array<std::uint8_t, 3> noise{ 0x12, 0xAA, 4 };
+    const auto rejected = parser.consume(noise, callback);
+    REQUIRE(rejected.invalidFrames == 1);
+    REQUIRE(rejected.discardedBytes == 3);
+    REQUIRE(rejected.lastFailure->code == FieldRanges::ParseError::InvalidSize);
+    REQUIRE(parser.consume(std::span{ first }.first(2), callback).frames == 0);
+    REQUIRE(parser.pendingSize() == 2);
+    REQUIRE(parser.consume(std::span{ first }.subspan(2), callback).frames == 1);
+
+    auto corrupt = first;
+    corrupt[4] ^= 1;
+    const auto badCrc = parser.consume(corrupt, callback);
+    REQUIRE(badCrc.invalidFrames == 1);
+    REQUIRE(badCrc.lastFailure->code == FieldRanges::ParseError::ChecksumMismatch);
+
+    std::array<std::uint8_t, first.size() + second.size()> combined{};
+    std::ranges::copy(first, combined.begin());
+    std::ranges::copy(second, combined.begin() + first.size());
+    REQUIRE(parser.consume(combined, callback).frames == 2);
+    REQUIRE(received == std::vector<std::vector<std::uint8_t>>{ { 1, 2 }, { 1, 2 }, { 3 } });
+
+    REQUIRE(parser.consume(std::span{ first }.first(1), callback).frames == 0);
+    parser.reset();// For example, when a receive timeout expires.
+    REQUIRE(parser.pendingSize() == 0);
+    REQUIRE(parser.consume(second, callback).frames == 1);
+}
+
+TEST_CASE("Detailed field parsing reports the failing field and name")
+{
+    static constexpr auto id = FieldConfiguration<0, std::uint8_t>{};
+    static constexpr auto temperature =
+      NamedFieldConfiguration<1, std::uint8_t, FieldRanges::MinMaxRange{ .min = std::uint8_t{ 10 }, .max = std::uint8_t{ 20 } }>{ .name = "temperature" };
+    constexpr std::array<std::uint8_t, 2> data = { 0x01, 0x05 };
+
+    constexpr auto result = MessageParser::convertAllDetailed(data, id, temperature);
+    STATIC_REQUIRE_FALSE(result.has_value());
+    STATIC_REQUIRE(result.error().code == FieldRanges::ParseError::BelowRange);
+    STATIC_REQUIRE(result.error().fieldIndex == 1);
+    STATIC_REQUIRE(result.error().fieldName == "temperature");
+
+    constexpr auto validation = MessageParser::validateMessageDetailed(data, id, temperature);
+    STATIC_REQUIRE_FALSE(validation.has_value());
+    STATIC_REQUIRE(validation.error().fieldIndex == 1);
+}
+
+TEST_CASE("Detailed span parsing reports short messages without reading out of bounds")
+{
+    static constexpr auto field = NamedFieldConfiguration<2, std::uint16_t>{ .name = "counter" };
+    constexpr std::array<std::uint8_t, 2> data = { 0x01, 0x02 };
+    const auto result = MessageParser::convertAllDetailed(std::span<const std::uint8_t>{ data }, field);
+
+    REQUIRE_FALSE(result.has_value());
+    REQUIRE(result.error().code == FieldRanges::ParseError::InvalidSize);
+    REQUIRE(result.error().fieldIndex == 0);
+    REQUIRE(result.error().fieldName == "counter");
+    REQUIRE(MessageParser::convertByteType(std::span<const std::uint8_t>{ data }, field).error() == FieldRanges::ParseError::InvalidSize);
+}
+
+TEST_CASE("Detailed frame parsing reports byte offsets and preserves the legacy error API")
+{
+    using Frame = MessageParser::FrameDefinition<0xAA, 0x55, 8, false>;
+    constexpr std::array<std::uint8_t, 5> data = { 0xAA, 0x02, 0x01, 0x02, 0x00 };
+
+    constexpr auto detailed = MessageParser::parseFrameDetailed<Frame>(data);
+    STATIC_REQUIRE_FALSE(detailed.has_value());
+    STATIC_REQUIRE(detailed.error().code == FieldRanges::ParseError::ValueNotExist);
+    STATIC_REQUIRE(detailed.error().byteOffset == 4);
+    STATIC_REQUIRE(detailed.error().fieldIndex == FieldRanges::ParseFailure::noField);
+    STATIC_REQUIRE(detailed.error().fieldName.empty());
+
+    constexpr auto legacy = MessageParser::parseFrame<Frame>(data);
+    STATIC_REQUIRE_FALSE(legacy.has_value());
+    STATIC_REQUIRE(legacy.error() == FieldRanges::ParseError::ValueNotExist);
+    REQUIRE(std::format("{}", detailed.error()) == "ValueNotExist at byte 4");
 }
 
 // ===========================================================================

@@ -10,11 +10,8 @@ class TypeSafeMessageParserConan(ConanFile):
     package_type = 'header-library'
     settings = 'os', 'compiler', 'build_type', 'arch'
     generators = 'CMakeDeps'
-    exports_sources = 'src/include/*'
-    default_options = {'spdlog/*:header_only': True}
-
+    exports_sources = 'CMakeLists.txt', 'cmake/*', 'src/CMakeLists.txt', 'src/include/*', 'templates/*'
     def requirements(self):
-        self.requires('spdlog/1.17.0')
         self.requires('catch2/3.15.0')
 
     def layout(self):
@@ -23,7 +20,9 @@ class TypeSafeMessageParserConan(ConanFile):
     def generate(self):
         tc = CMakeToolchain(self)
         tc.variables["CMAKE_CXX_STANDARD"] = 23
-        tc.variables["CMAKE_CXX_FLAGS"] = "-Wno-nullability-extension"
+        tc.variables["ENABLE_TESTING"] = False
+        tc.variables["BUILD_EXAMPLE"] = False
+        tc.variables["ENABLE_CONAN_PROVIDER"] = False
         tc.generate()
 
     def build(self):
@@ -32,8 +31,11 @@ class TypeSafeMessageParserConan(ConanFile):
         cmake.build()
 
     def package(self):
-        self.copy('*.h', src='src/include', dst='include')
+        cmake = CMake(self)
+        cmake.install()
 
     def package_info(self):
         self.cpp_info.bindirs = []
         self.cpp_info.libdirs = []
+        self.cpp_info.set_property('cmake_file_name', 'TypeSafeMessageParser')
+        self.cpp_info.set_property('cmake_target_name', 'TypeSafeMessageParser::TypeSafeMessageParser')

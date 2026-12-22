@@ -1,14 +1,40 @@
 # Type Safe Message Parser
 
+[![CMake](https://github.com/StephanKa/TypeSafeMessageParser/actions/workflows/build_cmake.yml/badge.svg?branch=main)](https://github.com/StephanKa/TypeSafeMessageParser/actions/workflows/build_cmake.yml)
+[![Docs](https://github.com/StephanKa/TypeSafeMessageParser/actions/workflows/docs_pages.yml/badge.svg?branch=main)](https://github.com/StephanKa/TypeSafeMessageParser/actions/workflows/docs_pages.yml)
+
 A **header-only, compile-time type-safe message parser library for C++23**. It parses raw byte arrays — such as those received from CAN bus, serial lines, or other embedded communication protocols — into strongly-typed C++ values with validated ranges, all evaluated at compile time where possible.
+
+## Quick Start
+
+Include the headers from `src/include` and compile with C++23:
+
+```cpp
+#include <MessageParser.h>
+#include <cstdint>
+#include <tuple>
+
+constexpr auto temperature = NamedFieldConfiguration<0, std::uint16_t>{ .name = "temperature" };
+constexpr auto message = MessageParser::makeMessage(temperature);
+constexpr auto bytes = message.encode({ 42 });
+static_assert(bytes.has_value());
+constexpr auto parsed = message.parse(*bytes);
+static_assert(parsed.has_value() && std::get<0>(*parsed) == 42);
+```
+
+`encode()` and `parse()` return `std::expected` values, so errors can be checked before accessing the result.
+
+To try this in [Compiler Explorer](https://godbolt.org/), run `python scripts/amalgamate.py` in the repository,
+paste the generated `single_include/MessageParser.h` into the editor, then append the example above without
+the `#include <MessageParser.h>` line. Select a C++23 compiler and add `-std=c++23` to its options.
 
 ## Features
 
-- **Header-only** — just include `MessageParser.h`, no compilation required
+- **Header-only** — include the umbrella `MessageParser.h` or focused headers such as `Codec.h` and `Frame.h`
 - **Compile-time parsing** — all parsing and validation can be performed via `constexpr`/`consteval`, catching errors at build time instead of runtime
 - **Type-safe field mapping** — fields are declared with an explicit type (`uint8_t`, `uint16_t`, `enum`, …) and a byte index; the parser reads and casts accordingly
 - **Compile-time factory helpers** — `makeField()` and `makeBitField()` reduce boilerplate when declaring field configurations
-- **Schema builder** — `makeSchema()` creates a `MessageSchema` object with `.convertAll()`, `.validate()`, and `.parse()` convenience methods
+- **Message definitions** — `makeMessage()` provides checked parse/encode/validate and compile-time layout diagnostics; the existing `makeSchema()` API remains available
 - **Range validation** — every field can carry a `MinMaxRange<T>` (inclusive min/max) or a `SpecificRange<V...>` (exact allowed values); validation returns `std::expected<T, ParseError>` so errors are always handled explicitly
 - **Custom validator predicates** — supply a `constexpr` lambda as a `CustomRange` to implement arbitrary validation logic (e.g., "must be a multiple of 4")
 - **Cross-field validation** — validate constraints that depend on multiple fields using `validateCrossField()` / `validateCrossFields()`
@@ -16,23 +42,27 @@ A **header-only, compile-time type-safe message parser library for C++23**. It p
 - **Enum support** — enum values are first-class citizens; a field typed as an enum is read from raw bytes and validated through the same range mechanism
 - **Signed integer support** — `int8_t`, `int16_t`, `int32_t` fields are parsed correctly via two's complement
 - **Floating-point fields** — `getFloatField()` / `getDoubleField()` parse IEEE 754 `float`/`double` from raw bytes
-- **Bit-field support** — `BitFieldConfiguration` allows parsing fields that span partial bytes (e.g., 3-bit flag at bit offset 5)
+- **Bit-field support** — bit fields up to 64 bits, including DBC Intel and Motorola numbering, with checked encoding
 - **Multi-byte fields** — fields wider than one byte (e.g., `uint16_t`, `uint32_t`) are supported
 - **Byte order control** — fields can be parsed as **big-endian** (default) or **little-endian** via the `ByteOrder` template parameter
 - **Message serialization (encode)** — `encodeField()` and `encodeFieldChecked()` write typed values back into byte arrays with the same compile-time safety
 - **CRC/checksum verification** — built-in `computeCrc8()`, `computeCrc16()`, `computeCrc32()`, and `verifyCrc8()`/`verifyCrc16()` for integrity checking
-- **Message framing** — `FrameDefinition` + `buildFrame()` / `parseFrame()` handle header/length/payload/CRC/trailer structure
+- **Message framing** — `FrameDefinition` + `buildFrame()` / `parseFrame()` handle header/length/payload/CRC/trailer structure; `FrameStreamParser` consumes arbitrary chunks without allocation
+- **Physical values** — `ScaledFieldConfiguration` applies a factor and offset and rejects physical values that cannot be represented exactly on encoding
+- **Variable-length views** — `parseLengthPrefixed()` and `parseTlv()` expose bounds-checked spans without allocation
 - **Message ID dispatch** — compile-time `MessageRegistry` maps message IDs to type-safe parse handlers
 - **Named fields** — `NamedFieldConfiguration` attaches a `string_view` name for debug printing and logging
 - **Reflection / field iteration** — `forEachField()`, `forEachFieldIndexed()`, `fieldCount()` for iterating over field definitions
 - **`std::span` support** — all parsing functions accept `std::span<const uint8_t>` in addition to `std::array`
-- **`std::format` integration** — `ParseError` has a `std::formatter` specialization for use with `std::format`
+- **`std::format` integration** — `ParseError` and `ParseFailure` have `std::formatter` specializations for `std::format`
+- **Detailed diagnostics** — `ParseFailure` carries the first failing field index/name or frame byte offset, while existing APIs retain their original error types
 - **`operator<<` overload** — stream `ParseError` to any `std::ostream`
 - **Static size checks** — `parseMessage()` `static_assert`s at compile time that the sum of all field sizes equals the actual array size, preventing buffer over/under-reads
 - **Rich error information** — `ParseError` distinguishes `ValueNotExist`, `BelowRange`, `AboveRange`, `InvalidSize`, `ChecksumMismatch`, and `CustomValidationFailed`
 - **Batch operations** — `convertAll()` parses all fields at once returning a tuple; `validateMessage()` checks all fields in one call
 - **`to_string` for errors** — `FieldRanges::to_string(ParseError)` provides human-readable error descriptions
-- **Single-header packaging** — CMake target `single_header` produces a single amalgamated header for easy distribution
+- **CMake package** — install/export target `TypeSafeMessageParser::TypeSafeMessageParser`, with Conan and vcpkg overlay-port support
+- **Single-header packaging** — CMake target `single_header` produces a self-contained amalgamated header for easy distribution
 - **Benchmark suite** — Catch2 benchmarks comparing parsing overhead across all operations
 - **C++23 utilities** — uses `std::to_underlying`, `consteval`, concepts, `std::expected`, and `std::bit_cast`
 
@@ -132,6 +162,10 @@ auto crossValid = validateCrossField(msg, [](const auto &m) {
 std::span<const uint8_t> spanMsg(msg);
 auto spanResult = convertByteType(spanMsg, Fields::rpm);
 
+// std::expected monadic operations preserve parse errors
+auto scaledRpm = convertByteType(spanMsg, Fields::rpm)
+    .transform([](auto rpm) { return rpm / 100; });
+
 // 12. std::format integration
 auto errStr = std::format("Error: {}", ParseError::BelowRange); // "Error: BelowRange"
 
@@ -156,12 +190,17 @@ forEachField([](const auto &f) { /* process each field */ },
 | `makeField<Index, T, Range, Order>()` | Compile-time factory that returns a `FieldConfiguration` |
 | `makeBitField<ByteIdx, BitOff, BitWidth, T, Range>()` | Compile-time factory that returns a `BitFieldConfiguration` |
 | `MessageSchema<Fields...>` / `makeSchema(fields...)` | Groups fields and provides schema-level parse/validate/convertAll helpers |
+| `MessageDefinition<Fields...>` / `makeMessage(fields...)` | Checked whole-message parse, encode, validate, and round-trip checks |
+| `inspectLayout<Fields...>()` | Reports bit-level coverage, gaps, and overlapping field indices |
+| `DbcBitFieldConfiguration<StartBit, Width, T, Order>` | DBC Intel/Motorola bit numbering with signed and unsigned values |
+| `ScaledFieldConfiguration<RawField>` | Applies physical-value factor, offset, and an optional unit label |
 | `MinMaxRange<T>{min, max}` | Inclusive minimum/maximum range |
 | `SpecificRange<V...>{}` | Exact set of allowed values |
 | `CustomRange<T, Pred>{predicate}` | Custom validator — any `constexpr` callable returning `bool` |
 | `ByteOrder::BigEndian` / `ByteOrder::LittleEndian` | Byte order for multi-byte fields (default: BigEndian) |
 | `ParseError` | Enum: `ValueNotExist`, `BelowRange`, `AboveRange`, `InvalidSize`, `ChecksumMismatch`, `CustomValidationFailed` |
 | `to_string(ParseError)` | Returns a `std::string_view` description of the error |
+| `ParseFailure` | Detailed error with a field index/name or frame byte offset |
 | `convertByteType(msg, field)` | Reads the field from `msg`, validates its range, returns `std::expected<T, ParseError>` |
 | `convertBitField(msg, field)` | Reads a bit-field from `msg` with range validation |
 | `getField<Field>(msg)` | Reads a single byte and casts it to the field's type (no range check) |
@@ -171,6 +210,8 @@ forEachField([](const auto &f) { /* process each field */ },
 | `getSize<Fields...>()` | Returns the total byte size of all given fields at compile time |
 | `convertAll(msg, fields...)` | Parses all fields, returns `std::tuple` of `std::expected` results |
 | `validateMessage(msg, fields...)` | Returns `true` if all fields pass range validation |
+| `convertAllDetailed(msg, fields...)` | Parses fields and returns the first failure with field index and optional name |
+| `validateMessageDetailed(msg, fields...)` | Returns `std::expected<void, ParseFailure>` with the first failing field |
 | `MessageSchema::convertAll(msg)` | Schema-level wrapper around `convertAll(msg, fields...)` |
 | `MessageSchema::validate(msg)` | Schema-level wrapper around `validateMessage(msg, fields...)` |
 | `MessageSchema::parse(msg)` | Schema-level wrapper around `parseMessage(msg, fields...)` |
@@ -214,6 +255,7 @@ forEachField([](const auto &f) { /* process each field */ },
 | `FrameDefinition<Header, Trailer, MaxPayload, HasCrc>` | Define a frame format |
 | `buildFrame<Frame>(payload)` | Construct a framed message from payload bytes |
 | `parseFrame<Frame>(data)` | Validate frame and extract payload `std::span` |
+| `parseFrameDetailed<Frame>(data)` | As above, returning frame byte offsets in `ParseFailure` |
 
 ### Message ID Dispatch
 
@@ -235,12 +277,9 @@ forEachField([](const auto &f) { /* process each field */ },
 
 ## Requirements
 
-- **C++23** compiler:
-  - GCC 14 / 15
-  - Clang 18 / 19 / 20 / 21
-  - MSVC 2019 / 2022
+- **C++23** compiler: GCC 14/15, Clang 18/19, or MSVC 2022 are exercised in CI; CMake presets also include Clang 20/21 and MSVC 2019
 - **CMake** ≥ 3.21
-- **Conan 2** (for dependency management)
+- **Conan 2** is used by the repository's developer build; consuming the installed CMake package does not require Conan
 
 ## Build Instructions
 
@@ -279,12 +318,16 @@ The output looks like this:
     "unixlike-clang-20-release"   - Clang 20 Release
     "unixlike-clang-21-debug"     - Clang 21 Debug
     "unixlike-clang-21-release"   - Clang 21 Release
+    "unixlike-clang-22-debug"     - Clang 22 Debug
+    "unixlike-clang-22-release"   - Clang 22 Release
+    "unixlike-clang-23-debug"     - Clang 23 Debug
+    "unixlike-clang-23-release"   - Clang 23 Release
     "windows-2022-msvc-debug"     - Visual Studio 17 2022 Debug
     "windows-2022-msvc-release"   - Visual Studio 17 2022 Release
 
 Choose a configuration which is suitable and use following command for example.
 
-    cmake --preset unixlike-clang-20-debug
+    cmake --preset unixlike-clang-23-debug
 
 ### Build
 
@@ -295,7 +338,7 @@ project (all targets):
 
 For example:
 
-    cmake --build --preset build-unixlike-clang-20-debug
+    cmake --build --preset build-unixlike-clang-23-debug
 
 ### Test
 
@@ -305,7 +348,7 @@ Run all tests using a test preset and ctest:
 
 For example:
 
-    ctest --preset test-unixlike-clang-20-debug
+    ctest --preset test-unixlike-clang-23-debug
 
 ## Compiler Warnings
 
@@ -390,12 +433,39 @@ cmake --build --preset <PRESET_NAME> --target single_header
 
 This produces `single_include/MessageParser.h` — a single file you can drop into any project.
 
+## CMake Package and Package Managers
+
+Install the header-only target and CMake package configuration:
+
+```bash
+cmake -S . -B build-package -DBUILD_EXAMPLE=OFF -DENABLE_TESTING=OFF -DENABLE_CONAN_PROVIDER=OFF
+cmake --build build-package
+cmake --install build-package --prefix <install-prefix>
+```
+
+Then consume it with:
+
+```cmake
+find_package(TypeSafeMessageParser CONFIG REQUIRED)
+target_link_libraries(my_target PRIVATE TypeSafeMessageParser::TypeSafeMessageParser)
+```
+
+The Conan recipe installs the same CMake target. For vcpkg, use the repository's
+overlay port:
+
+```bash
+vcpkg install typesafemessageparser --overlay-ports=<path-to-repository>/ports
+```
+
+The library headers are dependency-free. The CMake package installs the modular
+headers; `MessageParser.h` remains the umbrella include.
+
 ## Documentation
 
 Full Sphinx documentation with diagrams is available under `docs/`. To build:
 
 ```bash
-pip install -r requirements.txt
+uv pip install --system -r docs/requirements.txt
 cmake --build --preset <PRESET_NAME> --target sphinx-docs
 ```
 

@@ -21,6 +21,29 @@ ParseError
        CustomValidationFailed   // Custom predicate returned false
    };
 
+ParseFailure
+^^^^^^^^^^^^
+
+.. code-block:: cpp
+
+   struct ParseFailure {
+       ParseError code;
+       std::size_t fieldIndex;       // ParseFailure::noField when not field-based
+       std::string_view fieldName;   // Empty if the field is unnamed
+       std::size_t byteOffset;       // ParseFailure::noField when not frame-based
+   };
+
+Detailed parsing APIs return a ``ParseFailure`` identifying the first invalid field
+or the byte offset of a framing error. Existing APIs retain their original result
+types for source compatibility.
+
+.. code-block:: cpp
+
+   auto fields = MessageParser::convertAllDetailed(message, idField, temperatureField);
+   if (!fields) {
+       std::println("{}", fields.error()); // BelowRange at field 1 (temperature)
+   }
+
 to_string
 ^^^^^^^^^
 
@@ -95,7 +118,10 @@ CustomRange<T, Pred>
 
 .. code-block:: cpp
 
-   template<typename T, typename Pred>
+   template<typename Pred, typename T>
+   concept Validator = std::predicate<const Pred&, T>;
+
+   template<typename T, typename Pred> requires Validator<Pred, T>
    struct CustomRange {
        Pred predicate;
    };
@@ -116,6 +142,21 @@ that takes a value and returns ``bool``. Returns ``CustomValidationFailed`` on f
    constexpr auto isAligned = [](auto val) constexpr { return val % 4 == 0; };
    static constexpr auto aligned = FieldConfiguration<0, uint16_t,
        FieldRanges::CustomRange<uint16_t, decltype(isAligned)>{isAligned}>{};
+
+Stateless C++23 predicates may also use a static call operator:
+
+.. code-block:: cpp
+
+   struct Even {
+       static constexpr bool operator()(uint8_t value) { return value % 2 == 0; }
+   };
+   static constexpr auto field = FieldConfiguration<0, uint8_t,
+       FieldRanges::CustomRange<uint8_t, Even>{Even{}}>{};
+
+``FieldRanges::Validator`` rejects non-callable predicates at the declaration.
+``MessageParser::FieldConfig`` names the existing field-configuration concept;
+for example, ``MessageParser::convertByteType(msg, 42)`` fails its constraint
+instead of failing inside the parser.
 
 Concepts
 ^^^^^^^^
@@ -255,6 +296,26 @@ for the existing parser functions.
    static_assert(schema.validate(msg));
    constexpr auto parsed = schema.convertAll(msg);
 
+MessageDefinition and makeMessage
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``makeMessage(fields...)`` creates a checked whole-message interface.
+``parse(data)`` returns an ``expected`` tuple or the first ``ParseFailure``;
+``encode(values)`` returns an ``expected`` byte array or a failure.
+``validate(data)``, ``sizeBytes()``, and ``roundTrips(values)`` are also
+available. Size is the greatest field end, so unused bytes are zero on encode.
+``inspectLayout<Fields...>()`` reports covered and gap bits and the indices of
+the first overlapping pair. Message definitions reject overlapping fields at
+compile time. Existing ``makeSchema`` behavior is unchanged.
+
+.. code-block:: cpp
+
+   constexpr auto counter = NamedFieldConfiguration<0, std::uint16_t>{.name = "counter"};
+   constexpr auto message = MessageParser::makeMessage(counter);
+   constexpr auto bytes = message.encode({42});
+   static_assert(bytes && message.roundTrips({42}));
+   auto parsed = message.parse(*bytes);
+
 BitFieldConfiguration
 ---------------------
 
@@ -288,6 +349,13 @@ don't align to byte boundaries (common in CAN bus).
 - ``FieldType`` — The C++ type to cast the extracted bits to
 - ``Range`` — Optional range constraint
 
+Widths up to 64 bits are supported, including fields crossing nine bytes.
+Signed fields are sign-extended. ``DbcBitFieldConfiguration<StartBit, Width,
+T, DbcBitOrder::Intel>`` uses DBC little-endian start-bit numbering;
+``DbcBitOrder::Motorola`` uses DBC Motorola sawtooth numbering.
+``encodeBitFieldChecked`` preserves surrounding bits and rejects out-of-range
+values.
+
 **Example:**
 
 .. code-block:: cpp
@@ -298,6 +366,22 @@ don't align to byte boundaries (common in CAN bus).
    // 4-bit field at bit offset 0 with range validation
    static constexpr auto priority = BitFieldConfiguration<0, 0, 4, uint8_t,
        FieldRanges::MinMaxRange{.min = uint8_t{0}, .max = uint8_t{7}}>{};
+
+Scaled fields
+-------------
+
+``ScaledFieldConfiguration<RawField>`` wraps an integral or bit field and
+provides a factor, offset, and optional unit label. The physical value is
+``raw * factor + offset``. Encoding rejects non-finite inputs, zero or
+non-finite factors, raw overflow, and values that do not exactly reproduce
+the supplied ``double`` when decoded; no lossy rounding is performed.
+
+.. code-block:: cpp
+
+   using Raw = DbcBitFieldConfiguration<0, 12, std::int16_t, DbcBitOrder::Intel>;
+   constexpr ScaledFieldConfiguration<Raw> temperature{Raw{}, 0.5, -40.0, "C"};
+   constexpr auto message = MessageParser::makeMessage(temperature);
+   static_assert(message.roundTrips({10.0}));
 
 NamedFieldConfiguration
 -----------------------
@@ -470,6 +554,27 @@ validateMessage(msg, fields...)
 
 Checks whether all fields in the message have valid values (pass range validation).
 
+convertAllDetailed(msg, fields...)
+""""""""""""""""""""""""""""""""""
+
+.. code-block:: cpp
+
+   template<typename T, std::size_t size, typename... Fields>
+   constexpr auto convertAllDetailed(const std::array<T, size>& msg, const Fields&... fields);
+
+   template<typename... Fields>
+   constexpr auto convertAllDetailed(std::span<const std::uint8_t> msg, const Fields&... fields);
+
+Parses fields in order and returns ``std::expected<std::tuple<...>, ParseFailure>``.
+The first failure includes the zero-based field position and a field name when the
+configuration is a ``NamedFieldConfiguration``. Short spans return ``InvalidSize``.
+
+validateMessageDetailed(msg, fields...)
+"""""""""""""""""""""""""""""""""""""""
+
+Returns ``std::expected<void, ParseFailure>`` with the first failing field's
+context. The existing ``validateMessage`` overloads continue returning ``bool``.
+
 Conditional Parsing
 ^^^^^^^^^^^^^^^^^^^
 
@@ -588,6 +693,12 @@ Encodes an IEEE 754 ``double`` into 8 bytes at the given index.
 CRC / Checksum
 ^^^^^^^^^^^^^^
 
+``computeCrc<Parameters>(data)`` supports configurable unsigned CRC widths,
+normal-form polynomial, initial value, input/output reflection, and final XOR.
+Presets are ``Crc16Ccitt``, ``Crc16Modbus``, ``Crc16X25``, and ``Crc32C``.
+``computeFletcher16(data)`` and ``computeXorChecksum(data)`` provide additional
+checksums.
+
 computeCrc8(data)
 """""""""""""""""
 
@@ -596,6 +707,9 @@ computeCrc8(data)
    constexpr std::uint8_t computeCrc8(std::span<const std::uint8_t> data);
 
 Computes CRC-8 with polynomial 0x07, initial value 0x00.
+CRC-8, CRC-16, and CRC-32 use bitwise computation during constant evaluation
+and lookup tables at runtime. Using all three runtime tables requires about
+1.75 KiB of read-only storage.
 
 computeCrc16(data)
 """"""""""""""""""
@@ -682,6 +796,32 @@ automatically.
 
 **Returns:** ``std::array<uint8_t, Frame::overhead + PayloadSize>``
 
+For runtime-sized payloads, the overload taking ``std::span<const uint8_t>``
+returns ``std::expected<StaticVector<uint8_t, Frame::maxFrameSize>, ParseError>``.
+It rejects oversized payloads and does not allocate. ``StaticVector`` exposes
+``span()``, checked ``push_back()`` and ``resize()``, and ``clear()``.
+
+FrameStreamParser<Frame>
+""""""""""""""""""""""""
+
+``FrameStreamParser`` accepts arbitrary chunks using ``consume(bytes, callback)``.
+The callback receives a payload span valid only until the callback returns; it
+must not re-enter or reset the same parser. The returned ``StreamResult`` reports
+delivered frames, discarded bytes, invalid candidates, and the last framing
+failure in that call. Invalid candidates are resynchronized from their next
+byte. Call ``reset()`` on a transport timeout to discard a partial candidate.
+A plausible but incomplete length cannot be distinguished from a genuine
+partial frame until more bytes arrive or the caller resets the parser.
+
+Variable-length views
+"""""""""""""""""""""
+
+``parseLengthPrefixed(data)`` reads a one-byte length followed by its value.
+``parseTlv(data)`` reads a one-byte tag followed by the same length/value
+format. Both return ``expected`` containing non-owning value and remainder
+spans, or ``InvalidSize`` with a byte offset. The spans remain valid only as
+long as the input storage remains valid.
+
 parseFrame<Frame>(data)
 """""""""""""""""""""""
 
@@ -693,6 +833,13 @@ parseFrame<Frame>(data)
 
 Validates the frame structure (header, length, trailer, optional CRC) and returns
 a span over the payload bytes.
+
+parseFrameDetailed<Frame>(data)
+"""""""""""""""""""""""""""""""
+
+Returns the same payload span with ``ParseFailure`` on errors. The failure records
+the relevant frame byte offset. ``parseFrame`` remains available with its original
+``ParseError`` return type.
 
 **Errors:**
 

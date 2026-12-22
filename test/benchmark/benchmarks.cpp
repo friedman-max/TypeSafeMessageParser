@@ -11,7 +11,7 @@
 TEST_CASE("Benchmark single uint8_t field parsing", "[benchmark]")
 {
     static constexpr auto field = FieldConfiguration<0, uint8_t, FieldRanges::MinMaxRange{ .min = uint8_t{ 0 }, .max = uint8_t{ 255 } }>{};
-    std::array<uint8_t, 1> msg = { 0x42 };
+    constexpr std::array<uint8_t, 1> msg = { 0x42 };
 
     BENCHMARK("parse uint8_t field")
     {
@@ -22,7 +22,7 @@ TEST_CASE("Benchmark single uint8_t field parsing", "[benchmark]")
 TEST_CASE("Benchmark single uint16_t big-endian parsing", "[benchmark]")
 {
     static constexpr auto field = FieldConfiguration<0, uint16_t, FieldRanges::MinMaxRange{ .min = uint16_t{ 0 }, .max = uint16_t{ 65535 } }>{};
-    std::array<uint8_t, 2> msg = { 0x12, 0x34 };
+    constexpr std::array<uint8_t, 2> msg = { 0x12, 0x34 };
 
     BENCHMARK("parse uint16_t BE field")
     {
@@ -33,7 +33,7 @@ TEST_CASE("Benchmark single uint16_t big-endian parsing", "[benchmark]")
 TEST_CASE("Benchmark single uint16_t little-endian parsing", "[benchmark]")
 {
     static constexpr auto field = FieldConfiguration<0, uint16_t, FieldRanges::MinMaxRange{ .min = uint16_t{ 0 }, .max = uint16_t{ 65535 } }, ByteOrder::LittleEndian>{};
-    std::array<uint8_t, 2> msg = { 0x34, 0x12 };
+    constexpr std::array<uint8_t, 2> msg = { 0x34, 0x12 };
 
     BENCHMARK("parse uint16_t LE field")
     {
@@ -44,7 +44,7 @@ TEST_CASE("Benchmark single uint16_t little-endian parsing", "[benchmark]")
 TEST_CASE("Benchmark uint32_t field parsing", "[benchmark]")
 {
     static constexpr auto field = FieldConfiguration<0, uint32_t>{};
-    std::array<uint8_t, 4> msg = { 0xDE, 0xAD, 0xBE, 0xEF };
+    constexpr std::array<uint8_t, 4> msg = { 0xDE, 0xAD, 0xBE, 0xEF };
 
     BENCHMARK("parse uint32_t field")
     {
@@ -69,7 +69,7 @@ TEST_CASE("Benchmark multi-field message parsing", "[benchmark]")
     static constexpr auto f3 = FieldConfiguration<3, uint8_t, FieldRanges::MinMaxRange{ .min = uint8_t{ 0 }, .max = uint8_t{ 255 } }>{};
     static constexpr auto f4 = FieldConfiguration<4, uint32_t>{};
 
-    std::array<uint8_t, 8> msg = { 0x01, 0x01, 0xF4, 0x42, 0x00, 0x00, 0x10, 0x00 };
+    constexpr std::array<uint8_t, 8> msg = { 0x01, 0x01, 0xF4, 0x42, 0x00, 0x00, 0x10, 0x00 };
 
     BENCHMARK("convertAll 4 fields")
     {
@@ -89,7 +89,7 @@ TEST_CASE("Benchmark multi-field message parsing", "[benchmark]")
 TEST_CASE("Benchmark MinMaxRange validation", "[benchmark]")
 {
     static constexpr auto field = FieldConfiguration<0, uint8_t, FieldRanges::MinMaxRange{ .min = uint8_t{ 10 }, .max = uint8_t{ 200 } }>{};
-    std::array<uint8_t, 1> msg = { 100 };
+    constexpr std::array<uint8_t, 1> msg = { 100 };
 
     BENCHMARK("MinMaxRange check")
     {
@@ -100,7 +100,7 @@ TEST_CASE("Benchmark MinMaxRange validation", "[benchmark]")
 TEST_CASE("Benchmark SpecificRange validation", "[benchmark]")
 {
     static constexpr auto field = FieldConfiguration<0, uint8_t, FieldRanges::SpecificRange{ uint8_t{ 10 }, uint8_t{ 20 }, uint8_t{ 30 }, uint8_t{ 40 }, uint8_t{ 50 } }>{};
-    std::array<uint8_t, 1> msg = { 30 };
+    constexpr std::array<uint8_t, 1> msg = { 30 };
 
     BENCHMARK("SpecificRange check (5 values)")
     {
@@ -112,7 +112,7 @@ TEST_CASE("Benchmark CustomRange validation", "[benchmark]")
 {
     constexpr auto isEven = [](auto val) constexpr { return val % 2 == 0; };
     static constexpr auto field = FieldConfiguration<0, uint8_t, FieldRanges::CustomRange<uint8_t, decltype(isEven)>{ isEven }>{};
-    std::array<uint8_t, 1> msg = { 42 };
+    constexpr std::array<uint8_t, 1> msg = { 42 };
 
     BENCHMARK("CustomRange predicate check")
     {
@@ -151,10 +151,50 @@ TEST_CASE("Benchmark encode with validation", "[benchmark]")
 // Benchmark: CRC computation
 // ===========================================================================
 
+static std::uint8_t crc8Bitwise(std::span<const std::uint8_t> data)
+{
+    std::uint8_t crc = 0;
+    for (auto byte : data)
+    {
+        crc ^= byte;
+        for (int bit = 0; bit < 8; ++bit)
+            crc = static_cast<std::uint8_t>((crc << 1) ^ ((crc & 0x80) ? 0x07 : 0));
+    }
+    return crc;
+}
+
+static std::uint16_t crc16Bitwise(std::span<const std::uint8_t> data)
+{
+    std::uint16_t crc = 0xFFFF;
+    for (auto byte : data)
+    {
+        crc ^= static_cast<std::uint16_t>(byte) << 8;
+        for (int bit = 0; bit < 8; ++bit)
+            crc = static_cast<std::uint16_t>((crc << 1) ^ ((crc & 0x8000) ? 0x1021 : 0));
+    }
+    return crc;
+}
+
+static std::uint32_t crc32Bitwise(std::span<const std::uint8_t> data)
+{
+    std::uint32_t crc = 0xFFFFFFFF;
+    for (auto byte : data)
+    {
+        crc ^= byte;
+        for (int bit = 0; bit < 8; ++bit)
+            crc = (crc >> 1) ^ ((crc & 1) ? 0xEDB88320 : 0);
+    }
+    return ~crc;
+}
+
 TEST_CASE("Benchmark CRC-8 computation", "[benchmark]")
 {
     std::array<uint8_t, 8> data = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08 };
 
+    BENCHMARK("CRC-8 bitwise over 8 bytes")
+    {
+        return crc8Bitwise(data);
+    };
     BENCHMARK("CRC-8 over 8 bytes")
     {
         return MessageParser::computeCrc8(std::span<const uint8_t>(data));
@@ -165,6 +205,10 @@ TEST_CASE("Benchmark CRC-16 computation", "[benchmark]")
 {
     std::array<uint8_t, 8> data = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08 };
 
+    BENCHMARK("CRC-16 bitwise over 8 bytes")
+    {
+        return crc16Bitwise(data);
+    };
     BENCHMARK("CRC-16 over 8 bytes")
     {
         return MessageParser::computeCrc16(std::span<const uint8_t>(data));
@@ -175,6 +219,10 @@ TEST_CASE("Benchmark CRC-32 computation", "[benchmark]")
 {
     std::array<uint8_t, 8> data = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08 };
 
+    BENCHMARK("CRC-32 bitwise over 8 bytes")
+    {
+        return crc32Bitwise(data);
+    };
     BENCHMARK("CRC-32 over 8 bytes")
     {
         return MessageParser::computeCrc32(std::span<const uint8_t>(data));
@@ -189,6 +237,10 @@ TEST_CASE("Benchmark CRC-32 over 64 bytes", "[benchmark]")
         data[i] = static_cast<uint8_t>(i);
     }
 
+    BENCHMARK("CRC-32 bitwise over 64 bytes")
+    {
+        return crc32Bitwise(data);
+    };
     BENCHMARK("CRC-32 over 64 bytes")
     {
         return MessageParser::computeCrc32(std::span<const uint8_t>(data));
@@ -265,7 +317,7 @@ TEST_CASE("Benchmark bit-field parsing", "[benchmark]")
 
 TEST_CASE("Benchmark float field parsing", "[benchmark]")
 {
-    std::array<uint8_t, 4> msg = { 0x40, 0x48, 0xF5, 0xC3 };// 3.14f
+    constexpr std::array<uint8_t, 4> msg = { 0x40, 0x48, 0xF5, 0xC3 };// 3.14f
 
     BENCHMARK("getFloatField BE")
     {
